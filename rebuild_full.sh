@@ -6,8 +6,9 @@
 #       若未传目标版本，则使用仓库中版本号最大的版本
 #       变更/删除的旧图统一保留在输出目录的 diff/ 下：
 #         diff/changed/<分类>/  被覆盖的旧图（最近一次覆盖前）
-#         diff/deleted/<分类>/  被删除的旧图
+#         diff/deleted/<分类>/  被删除的旧图（若在后续版本恢复则移除归档）
 #       并生成 diff/changed_log.txt 与 diff/deleted_log.txt
+#       删除输入兼容旧版 <版本>/deleted/ 与新版 <版本>/diff/deleted/
 #       遍历时跳过 .gitkeep、xxx#xxx.png，以及所有 *_full 目录
 
 set -e
@@ -62,9 +63,10 @@ CHANGED_LOG=()
 DELETED_LOG=()
 
 # 6. 依次叠加每个版本，直到目标版本
+REACHED_TARGET=0
 for v in "${VERSIONS[@]}"; do
-    if [[ "$v" > "$TARGET_VER" ]]; then
-        break
+    if [ "$v" = "$TARGET_VER" ]; then
+        REACHED_TARGET=1
     fi
 
     echo "叠加 $v/"
@@ -101,47 +103,68 @@ for v in "${VERSIONS[@]}"; do
                 if [ -n "${DELETED_RECORD[$name]}" ]; then
                     echo "  [恢复] $name (曾于 ${DELETED_RECORD[$name]#*|} 删除)"
                     unset DELETED_RECORD["$name"]
+                    for s in item_icon status_icon others; do
+                        rm -f "$OUTPUT/diff/deleted/$s/$name"
+                    done
                 fi
             done
         fi
     done
 
-    # 6b. 处理 deleted/：旧图保留到 diff/deleted/，然后删除
-    if [ -d "$v/deleted" ]; then
+    # 6b. 处理删除：兼容旧版 $v/deleted/ 与新版 $v/diff/deleted/
+    declare -A DEL_LIST=()
+    for del_root in "$v/deleted" "$v/diff/deleted"; do
+        [ -d "$del_root" ] || continue
         for sub in item_icon status_icon others; do
-            if [ -d "$v/deleted/$sub" ]; then
-                for f in "$v/deleted/$sub"/*; do
-                    [ -e "$f" ] || continue
-                    name="${f##*/}"
-                    [ "$name" = ".gitkeep" ] && continue
-                    [[ "$name" == *"#"*".png" ]] && continue
+            [ -d "$del_root/$sub" ] || continue
+            for f in "$del_root/$sub"/*; do
+                [ -e "$f" ] || continue
+                name="${f##*/}"
+                [ "$name" = ".gitkeep" ] && continue
+                [[ "$name" == *"#"*".png" ]] && continue
+                DEL_LIST["$name"]="$sub"
+            done
+        done
+    done
 
-                    found_sub="unknown"
-                    for s in item_icon status_icon others; do
-                        if [ -f "$OUTPUT/$s/$name" ]; then
-                            found_sub="$s"
-                            break
-                        fi
-                    done
-
-                    if [ -f "$OUTPUT/$found_sub/$name" ]; then
-                        mkdir -p "$OUTPUT/diff/deleted/$found_sub"
-                        cp "$OUTPUT/$found_sub/$name" "$OUTPUT/diff/deleted/$found_sub/$name"
-                        DELETED_LOG+=("$name | $found_sub | $v")
-                    else
-                        echo "  [警告] 删除文件在完整状态中不存在: $name (分类: $found_sub)"
-                        DELETED_LOG+=("$name | $found_sub | $v")
-                    fi
-
-                    rm -f "$OUTPUT/item_icon/$name" "$OUTPUT/status_icon/$name" "$OUTPUT/others/$name"
-
-                    if [ -z "${DELETED_RECORD[$name]}" ]; then
-                        DELETED_RECORD["$name"]="$found_sub|$v"
-                    fi
-                done
+    for name in "${!DEL_LIST[@]}"; do
+        # 同一版本主目录中重新出现的文件视为恢复，跳过其删除记录
+        restored=0
+        for s in item_icon status_icon others; do
+            if [ -f "$v/$s/$name" ]; then
+                restored=1
+                break
             fi
         done
-    fi
+        [ "$restored" -eq 1 ] && continue
+        # 往版已删除的文件不再重复归档，保留首次删除记录
+        [ -n "${DELETED_RECORD[$name]}" ] && continue
+
+        found_sub="unknown"
+        for s in item_icon status_icon others; do
+            if [ -f "$OUTPUT/$s/$name" ]; then
+                found_sub="$s"
+                break
+            fi
+        done
+
+        if [ -f "$OUTPUT/$found_sub/$name" ]; then
+            mkdir -p "$OUTPUT/diff/deleted/$found_sub"
+            cp "$OUTPUT/$found_sub/$name" "$OUTPUT/diff/deleted/$found_sub/$name"
+            DELETED_LOG+=("$name | $found_sub | $v")
+        else
+            echo "  [警告] 删除文件在完整状态中不存在: $name (分类: $found_sub)"
+            DELETED_LOG+=("$name | $found_sub | $v")
+        fi
+
+        rm -f "$OUTPUT/item_icon/$name" "$OUTPUT/status_icon/$name" "$OUTPUT/others/$name"
+
+        if [ -z "${DELETED_RECORD[$name]}" ]; then
+            DELETED_RECORD["$name"]="$found_sub|$v"
+        fi
+    done
+
+    [ "$REACHED_TARGET" -eq 1 ] && break
 done
 
 # 7. 清理主内容里残留的 .gitkeep（保留 diff/ 下的）

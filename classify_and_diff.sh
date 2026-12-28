@@ -1,17 +1,19 @@
 #!/bin/bash
 # classify_and_diff.sh
-# 用法: ./classify_and_diff.sh <Sprite目录> <新版本号>
+# 用法: ./classify_and_diff.sh <Sprite目录> <新版本号> [基准目录]
+#   基准目录省略时自动取版本号最大的 *_full/ 目录。
 #
 # 规则:
 #   1) 文件名首次出现 -> 直接新增，不比对
-#   2) 文件名已存在   -> dHash 比对:
-#        distance <= SAME_THRESHOLD -> 重复，跳过
-#        distance >  SAME_THRESHOLD -> 变更:
+#   2) 文件名已存在   -> dHash 比对 (默认 SAME_THRESHOLD=20，可用环境变量覆盖):
+#        distance <= 20 -> 重复，跳过
+#        distance >  20 -> 变更:
 #            新图 -> 根目录分类文件夹
 #            旧图 -> diff/changed/<分类>/
-#   3) 基准有、Sprite 没有 -> 删除，旧图放入 diff/deleted/<分类>/
+#   3) 基准有、Sprite 没有、且往版未删除 -> 删除，旧图放入 diff/deleted/<分类>/
 #   仅输出本次运行的差异，不生成任何 log，不累积历史。
 #   忽略 .gitkeep 和所有 *"#"*.png
+#   历史删除兼容旧版 <版本>/deleted/ 与新版 <版本>/diff/deleted/
 
 set -e
 
@@ -20,9 +22,10 @@ cd "$ROOT"
 
 INCOMING="$1"
 NEWVER="$2"
+BASELINE_ARG="${3:-}"
 
 if [ -z "$INCOMING" ] || [ -z "$NEWVER" ]; then
-    echo "用法: ./classify_and_diff.sh <Sprite目录> <新版本号>"
+    echo "用法: ./classify_and_diff.sh <Sprite目录> <新版本号> [基准目录]"
     exit 1
 fi
 if [ ! -d "$INCOMING" ]; then
@@ -32,7 +35,7 @@ fi
 
 # ============ 配置 ============
 USE_DHASH="${USE_DHASH:-1}"
-SAME_THRESHOLD="${SAME_THRESHOLD:-5}"
+SAME_THRESHOLD="${SAME_THRESHOLD:-20}"
 DHASH_BATCH="$ROOT/dhash_batch.py"
 
 # ============ 选择 Python ============
@@ -64,11 +67,19 @@ elif ! "$PY" -c "import PIL" >/dev/null 2>&1; then
     fi
 fi
 
-# ============ 1. 找最新 _full ============
-LATEST_FULL=$(ls -d Ver*_full/ 2>/dev/null | sed 's#/##' | sort -V | tail -n 1)
-if [ -z "$LATEST_FULL" ]; then
-    echo "错误: 未找到任何 *_full 目录"
-    exit 1
+# ============ 1. 选择对比基准 ============
+if [ -n "$BASELINE_ARG" ]; then
+    LATEST_FULL="${BASELINE_ARG%/}"
+    if [ ! -d "$LATEST_FULL" ]; then
+        echo "错误: 基准目录不存在: $LATEST_FULL"
+        exit 1
+    fi
+else
+    LATEST_FULL=$(ls -d Ver*_full/ 2>/dev/null | sed 's#/##' | sort -V | tail -n 1)
+    if [ -z "$LATEST_FULL" ]; then
+        echo "错误: 未找到任何 *_full 目录"
+        exit 1
+    fi
 fi
 
 echo "对比基准: $LATEST_FULL"
@@ -196,17 +207,51 @@ for f in "$INCOMING"/*; do
     # ---- 首次出现：直接新增，不比对 ----
     target=$(classify "$name")
     cp "$f" "$NEWVER/$target/$name"
-    BASELINE_NAMES["$name"]=1
-    BASELINE_RELPATH["$name"]="$target/$name"
     echo "[新增-首次出现] $name → $target/"
 done
 
 # ============ 8. 处理删除（只输出本次删除） ============
 echo ""
 echo "--- 处理删除 ---"
+
+# 重放基准版本及之前的历史删除状态，避免把往版已归档的删除重复输出
+declare -A HIST_DELETED
+BASELINE_VER="${LATEST_FULL##*/}"
+BASELINE_VER="${BASELINE_VER%_full}"
+if [ "$BASELINE_VER" != "$LATEST_FULL" ] && [ -d "$BASELINE_VER" ]; then
+    for v in $(ls -d Ver*/ 2>/dev/null | sed 's#/##' | grep -v '_full$' | sort -V); do
+        # 兼容旧版 $v/deleted/ 与新版 $v/diff/deleted/
+        for del_root in "$v/deleted" "$v/diff/deleted"; do
+            [ -d "$del_root" ] || continue
+            for sub in item_icon status_icon others; do
+                [ -d "$del_root/$sub" ] || continue
+                for f in "$del_root/$sub"/*; do
+                    [ -e "$f" ] || continue
+                    name="${f##*/}"
+                    [ "$name" = ".gitkeep" ] && continue
+                    [[ "$name" == *"#"*".png" ]] && continue
+                    HIST_DELETED["$name"]=1
+                done
+            done
+        done
+        # 同版本主目录重新出现的文件视为恢复，清除历史删除标记（恢复优先于删除）
+        for sub in item_icon status_icon others; do
+            [ -d "$v/$sub" ] || continue
+            for f in "$v/$sub"/*; do
+                [ -e "$f" ] || continue
+                name="${f##*/}"
+                [ "$name" = ".gitkeep" ] && continue
+                [[ "$name" == *"#"*".png" ]] && continue
+                unset "HIST_DELETED[$name]"
+            done
+        done
+        [ "$v" = "$BASELINE_VER" ] && break
+    done
+fi
+
 declare -A DELETED_FILES
 for name in "${!BASELINE_NAMES[@]}"; do
-    if [ -z "${INCOMING_NAMES[$name]}" ]; then
+    if [ -z "${INCOMING_NAMES[$name]}" ] && [ -z "${HIST_DELETED[$name]}" ]; then
         DELETED_FILES["$name"]=1
     fi
 done
